@@ -43,4 +43,10 @@ describe('PaymentTransactionDto', () => {
 
     expect(errors.some((e) => e.property === 'payment_date')).toBe(true);
   });
+
+  it.each([0, -5])('rejects a non-positive paid_amount (%p)', (paid_amount) => {
+    const { errors } = validate({ paid_amount });
+
+    expect(errors.some((e) => e.property === 'paid_amount')).toBe(true);
+  });
 });

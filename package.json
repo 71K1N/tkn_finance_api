@@ -26,6 +26,7 @@
     "migrate:populate-owner-user-id": "ts-node src/migrations/run-populate-owner-user-id.ts",
     "migrate:normalize-due-date": "ts-node src/migrations/run-normalize-due-date.ts",
     "migrate:populate-account-type": "ts-node src/migrations/run-populate-account-type.ts",
+    "migrate:backfill-paid-amount": "ts-node src/migrations/run-backfill-paid-amount.ts",
     "deploy:rasp": "bash scripts/deploy-rasp.sh",
     "prepare": "husky || true",
     "release": "commit-and-tag-version"

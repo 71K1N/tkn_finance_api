@@ -5,6 +5,7 @@ import { ObjectId } from 'mongodb';
 import { Budget, RolloverPolicy } from './entities/budget.entity';
 import { BudgetAlert, AlertLevel } from './entities/budget-alert.entity';
 import { Transaction } from '../transaction/entities/transaction.entity';
+import { effectiveAmount } from '../transaction/effective-amount';
 import { Subcategory } from '../subcategory/entities/subcategory.entity';
 import { CreateBudgetDto } from './dto/create-budget.dto';
 import { UpdateBudgetDto } from './dto/update-budget.dto';
@@ -204,7 +205,8 @@ export class BudgetService {
       } as any,
     });
 
-    return transactions.reduce((sum, tx) => sum + Number(tx.amount), 0);
+    // Valued at what was actually paid, same rule as every report (TKN-64).
+    return transactions.reduce((sum, tx) => sum + effectiveAmount(tx), 0);
   }
 
   /**

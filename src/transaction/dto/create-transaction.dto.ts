@@ -47,6 +47,7 @@ export class CreateTransactionDto {
 
   @IsOptional()
   @IsNumber()
+  @IsPositive()
   paid_amount?: number;
 
   @IsString()
