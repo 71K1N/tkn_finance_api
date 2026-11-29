@@ -323,6 +323,13 @@ export class TransactionService {
     dateRange?: { from?: string; to?: string; category_id?: string },
   ) {
     const baseWhere: Record<string, any> = { user_id: userId };
+    // A transfer is stored as two legs (origin + mirror). Without an account filter
+    // both would show up as identical rows, so the overview keeps only the origin
+    // leg; filtering by an account still returns that account's own leg (the mirror
+    // for the destination). `$ne: true` keeps legacy legs that predate the flag.
+    if (!query.filters?.account_id) {
+      baseWhere.is_transfer_mirror = { $ne: true };
+    }
     // An unplanned transaction (see hasDueDate()) has no due_date at all, so a range
     // match on due_date alone silently drops every unplanned-but-paid transaction from
     // a date-filtered list. Matching due_date OR payment_date covers both: planned

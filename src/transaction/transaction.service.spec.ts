@@ -1114,7 +1114,26 @@ describe('TransactionService', () => {
     it('scopes every query to the authenticated user', async () => {
       await service.findAll(7, query);
 
-      expect(lastPaginateOptions().baseWhere).toEqual({ user_id: 7 });
+      expect(lastPaginateOptions().baseWhere.user_id).toBe(7);
+    });
+
+    it('hides the mirror leg of transfers when no account filter is given', async () => {
+      await service.findAll(1, query);
+
+      expect(lastPaginateOptions().baseWhere.is_transfer_mirror).toEqual({
+        $ne: true,
+      });
+    });
+
+    it('keeps the mirror leg when filtering by account, so the destination sees its entry', async () => {
+      await service.findAll(1, {
+        ...query,
+        filters: { account_id: '507f1f77bcf86cd799439011' },
+      } as FindAllQueryDto);
+
+      expect(lastPaginateOptions().baseWhere).not.toHaveProperty(
+        'is_transfer_mirror',
+      );
     });
 
     it('applies from/to as an inclusive string range over due_date, OR a matching UTC range over payment_date', async () => {
