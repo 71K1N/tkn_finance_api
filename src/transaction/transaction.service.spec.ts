@@ -1147,6 +1147,33 @@ describe('TransactionService', () => {
       expect(stages[0].$set.effective_amount).toBe(EFFECTIVE_AMOUNT);
     });
 
+    // paginate() goes through aggregateEntity(), which drops the computed field, so
+    // findAll must put it back on every returned item.
+    it('returns effective_amount on every item', async () => {
+      (paginate as jest.Mock).mockResolvedValueOnce({
+        data: [
+          {
+            amount: 100,
+            payment_date: new Date('2026-11-29T03:00:00Z'),
+            paid_amount: 110,
+          },
+          {
+            amount: 100,
+            payment_date: new Date('2026-11-29T03:00:00Z'),
+            paid_amount: 0,
+          },
+          { amount: 80, payment_date: null, paid_amount: 50 },
+        ],
+        pagination: {},
+      });
+
+      const result = await service.findAll(1, query);
+
+      expect(result.data.map((tx: any) => tx.effective_amount)).toEqual([
+        110, 100, 80,
+      ]);
+    });
+
     it('allows sorting by effective_amount while keeping amount sortable', async () => {
       await service.findAll(1, query);
 
