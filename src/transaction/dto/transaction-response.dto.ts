@@ -43,6 +43,11 @@ export class TransactionResponseDto {
   account_id: string;
   target_account_id?: string | null;
   paid_amount: number;
+  /**
+   * What the transaction is worth in every figure (see effective-amount.ts):
+   * paid_amount when paid with one recorded, amount otherwise. Set by findAll.
+   */
+  effective_amount?: number;
   type: string;
   is_planned?: boolean;
   created_at: Date;

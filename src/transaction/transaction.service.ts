@@ -34,27 +34,13 @@ import {
   todayString,
 } from '../common/date/month-range.util';
 import { SummaryStatus } from './summary-status.enum';
+import {
+  EFFECTIVE_AMOUNT,
+  EffectiveAmountFields,
+  effectiveAmount,
+} from './effective-amount';
 
 const UNCATEGORIZED_LABEL = 'Sem categoria';
-
-/**
- * What a transaction is worth in any figure that reports money already moved:
- * the amount it was actually paid for, falling back to the planned amount when
- * no paid amount was recorded.
- *
- * `$ifNull: ['$paid_amount', '$amount']` is NOT enough here. It recovers absent
- * and null, but not a literal 0 — and paid_amount is declared `default: 0` on the
- * entity while CreateTransactionDto leaves it optional even when payment_date is
- * set, so a transaction can be created already-paid with paid_amount absent, null,
- * or 0. `$gt: 0` treats all three uniformly as "nothing was recorded". Amounts are
- * @IsPositive at creation, so this can never reject a legitimately recorded value.
- *
- * Shared by getSummary's PAID branch and getMonthlyTrend so the dashboard's cards
- * and its charts cannot value the same payment differently.
- */
-const SETTLED_AMOUNT = {
-  $cond: [{ $gt: ['$paid_amount', 0] }, '$paid_amount', '$amount'],
-};
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 // Max rows listed per group in findDue(); totals and counts always cover the whole group.
@@ -123,19 +109,33 @@ export class TransactionService {
 
   /**
    * The signed balance effect a transaction has on its linked account: zero
-   * while unpaid, +paid_amount for income, -paid_amount for expense. Transfers
-   * are not expressed through this — their movement is unconditional at
-   * creation and reconciled separately (see removeTransfer).
+   * while unpaid, +effective amount for income, -effective amount for expense.
+   * Writes always record paid_amount on a paid transaction (see
+   * normalizePaidAmount), so for new data this is the paid_amount itself.
+   * Transfers are not expressed through this — their movement is unconditional
+   * at creation and reconciled separately (see removeTransfer).
    */
   private balanceEffect(
-    tx: Pick<Transaction, 'type' | 'payment_date' | 'paid_amount'>,
+    tx: EffectiveAmountFields & { type?: string | null },
   ): number {
     if (!tx.payment_date) return 0;
-    const amount = Number(tx.paid_amount || 0);
+    const amount = effectiveAmount(tx);
     const type = (tx.type || '').toLowerCase();
     if (type === 'income') return amount;
     if (type === 'expense') return -amount;
     return 0;
+  }
+
+  /**
+   * A paid INCOME/EXPENSE always records what was paid: when it ends up with a
+   * payment_date but no positive paid_amount, the planned amount is recorded.
+   * A positive paid_amount already present is left alone, even if amount
+   * changed — what counts is what was paid.
+   */
+  private normalizePaidAmount(tx: EffectiveAmountFields): void {
+    if (tx.payment_date && !(Number(tx.paid_amount) > 0)) {
+      tx.paid_amount = Number(tx.amount);
+    }
   }
 
   private async applyBalanceDelta(
@@ -295,6 +295,7 @@ export class TransactionService {
       created_at: now,
       updated_at: now,
     };
+    this.normalizePaidAmount(payload);
 
     const effect = this.balanceEffect(payload as any);
 
@@ -365,6 +366,7 @@ export class TransactionService {
       sortableFields: [
         'name',
         'amount',
+        'effective_amount',
         'due_date',
         'payment_date',
         'type',
@@ -386,6 +388,9 @@ export class TransactionService {
             is_planned: {
               $gt: [{ $strLenCP: { $ifNull: ['$due_date', ''] } }, 0],
             },
+            // Computed server-side (not only in the client) so sorting by it orders
+            // by the same value the list displays.
+            effective_amount: EFFECTIVE_AMOUNT,
           },
         },
       ],
@@ -537,16 +542,12 @@ export class TransactionService {
       };
     }
 
-    // Only the PAID totals describe money that actually moved, so only they are
-    // valued at the settled amount; ALL and PENDING are forecasts and stay on the
-    // planned amount.
-    const amountExpression =
-      status === SummaryStatus.PAID ? SETTLED_AMOUNT : '$amount';
-
+    // EFFECTIVE_AMOUNT already values pending transactions at amount, so one
+    // expression serves every status.
     const results = (await this.transactionRepository
       .aggregate([
         { $match: match },
-        { $group: { _id: '$type', total: { $sum: amountExpression } } },
+        { $group: { _id: '$type', total: { $sum: EFFECTIVE_AMOUNT } } },
       ])
       .toArray()) as unknown as { _id: string; total: number }[];
 
@@ -591,7 +592,7 @@ export class TransactionService {
         {
           $group: {
             _id: '$subcategory_id',
-            total: { $sum: '$amount' },
+            total: { $sum: EFFECTIVE_AMOUNT },
             transactionCount: { $sum: 1 },
           },
         },
@@ -778,10 +779,10 @@ export class TransactionService {
               },
               type: '$type',
             },
-            // Settled amount, not planned: this series only ever contains paid
+            // Effective amount, not planned: this series only ever contains paid
             // transactions, and the account balance it is reconciled against is
-            // itself derived from paid_amount (see balanceEffect).
-            total: { $sum: SETTLED_AMOUNT },
+            // derived from the same rule (see balanceEffect).
+            total: { $sum: EFFECTIVE_AMOUNT },
           },
         },
       ])
@@ -860,7 +861,7 @@ export class TransactionService {
               },
               type: '$type',
             },
-            total: { $sum: SETTLED_AMOUNT },
+            total: { $sum: EFFECTIVE_AMOUNT },
             count: { $sum: 1 },
           },
         },
@@ -950,7 +951,7 @@ export class TransactionService {
         {
           $group: {
             _id: '$is_planned',
-            total: { $sum: '$amount' },
+            total: { $sum: EFFECTIVE_AMOUNT },
             count: { $sum: 1 },
           },
         },
@@ -1174,6 +1175,9 @@ export class TransactionService {
     }
     transaction.updated_by = userId;
     transaction.updated_at = new Date();
+    if (!isTransfer) {
+      this.normalizePaidAmount(transaction);
+    }
 
     const beforeEffect = this.balanceEffect(before);
     const afterEffect = isTransfer ? 0 : this.balanceEffect(transaction);
@@ -1343,6 +1347,7 @@ export class TransactionService {
     const paidAmount = paymentDto.paid_amount;
     const effect = this.balanceEffect({
       type: transaction.type,
+      amount: transaction.amount,
       payment_date: paymentDate,
       paid_amount: paidAmount,
     });

@@ -18,17 +18,13 @@ import { CreateTransactionDto } from './dto/create-transaction.dto';
 import { FindAllQueryDto } from '../common/pagination/find-all-query.dto';
 import { paginate } from '../common/pagination/paginate.util';
 import { SummaryStatus } from './summary-status.enum';
+import { EFFECTIVE_AMOUNT } from './effective-amount';
 import {
   APP_TIMEZONE,
   dayKeyOf,
   dayToRange,
   monthToRange,
 } from '../common/date/month-range.util';
-
-/** The settled-amount accumulator the service is expected to build. */
-const SETTLED_AMOUNT_EXPRESSION = {
-  $cond: [{ $gt: ['$paid_amount', 0] }, '$paid_amount', '$amount'],
-};
 
 jest.mock('../common/pagination/paginate.util', () => ({
   paginate: jest.fn().mockResolvedValue({ data: [], pagination: {} }),
@@ -127,22 +123,6 @@ describe('TransactionService', () => {
       fieldMatches('due_date', doc.due_date) &&
       fieldMatches('payment_date', doc.payment_date)
     );
-  };
-
-  /** Evaluates the settled-amount `$cond` the way Mongo would, against one doc. */
-  const evalSettled = (
-    expr: any,
-    doc: { amount: number; paid_amount?: number | null },
-  ): number => {
-    if (expr === '$amount') return doc.amount;
-    const [condition, whenTrue, whenFalse] = expr.$cond;
-    const [fieldRef, threshold] = condition.$gt;
-    const fieldValue = (doc as Record<string, any>)[fieldRef.slice(1)];
-    const picked =
-      typeof fieldValue === 'number' && fieldValue > threshold
-        ? whenTrue
-        : whenFalse;
-    return (doc as Record<string, any>)[picked.slice(1)];
   };
 
   /** The options object handed to the last paginate() call. */
@@ -271,6 +251,41 @@ describe('TransactionService', () => {
       const [, filter, update] = bankAccountCalls('updateOne')[0];
       expect(filter).toEqual({ _id: accountId });
       expect(update).toEqual({ $inc: { balance: -100 } });
+    });
+
+    it('records paid_amount = amount and moves the balance when created paid without paid_amount', async () => {
+      await service.create(
+        { ...baseDto, payment_date: new Date('2026-07-01') } as any,
+        USER_ID,
+      );
+
+      const [, doc] = transactionCalls('insertOne')[0];
+      expect(doc.paid_amount).toBe(100);
+      const [, , update] = bankAccountCalls('updateOne')[0];
+      expect(update).toEqual({ $inc: { balance: -100 } });
+    });
+
+    it('keeps a divergent paid_amount and moves the balance by it', async () => {
+      await service.create(
+        {
+          ...baseDto,
+          payment_date: new Date('2026-07-01'),
+          paid_amount: 95,
+        } as any,
+        USER_ID,
+      );
+
+      const [, doc] = transactionCalls('insertOne')[0];
+      expect(doc.paid_amount).toBe(95);
+      const [, , update] = bankAccountCalls('updateOne')[0];
+      expect(update).toEqual({ $inc: { balance: -95 } });
+    });
+
+    it('does not record a paid_amount on an unpaid transaction', async () => {
+      await service.create(baseDto, USER_ID);
+
+      const [, doc] = transactionCalls('insertOne')[0];
+      expect(doc.paid_amount).toBeUndefined();
     });
 
     it('writes the transaction and the balance update inside the same session', async () => {
@@ -749,6 +764,66 @@ describe('TransactionService', () => {
         ]);
       });
 
+      it('records paid_amount = amount when an edit marks it paid without paid_amount', async () => {
+        transactionRepository.findOne.mockResolvedValue(existingTransaction());
+
+        await service.update(
+          id,
+          { payment_date: new Date('2026-07-01') } as any,
+          USER_ID,
+        );
+
+        const [, , { $set }] = transactionCalls('updateOne')[0];
+        expect($set.paid_amount).toBe(100);
+        const calls = bankAccountCalls('updateOne');
+        expect(calls).toHaveLength(1);
+        expect(calls[0][2]).toEqual({ $inc: { balance: -100 } });
+      });
+
+      it('keeps a divergent paid_amount when an edit does not send one', async () => {
+        transactionRepository.findOne.mockResolvedValue(
+          existingTransaction({
+            payment_date: new Date('2026-07-01'),
+            paid_amount: 95,
+          }),
+        );
+
+        await service.update(id, { name: 'Mercado' } as any, USER_ID);
+
+        const [, , { $set }] = transactionCalls('updateOne')[0];
+        expect($set.paid_amount).toBe(95);
+        // reversing -95 and re-applying -95 nets to zero
+        const net = bankAccountCalls('updateOne').reduce(
+          (t, [, , u]) => t + u.$inc.balance,
+          0,
+        );
+        expect(net).toBe(0);
+      });
+
+      it('keeps a divergent paid_amount when only amount changes', async () => {
+        transactionRepository.findOne.mockResolvedValue(
+          existingTransaction({
+            payment_date: new Date('2026-07-01'),
+            paid_amount: 95,
+          }),
+        );
+
+        await service.update(id, { amount: 200 } as any, USER_ID);
+
+        const [, , { $set }] = transactionCalls('updateOne')[0];
+        expect($set.amount).toBe(200);
+        expect($set.paid_amount).toBe(95);
+      });
+
+      it('does not record a paid_amount on a pending edit', async () => {
+        transactionRepository.findOne.mockResolvedValue(existingTransaction());
+
+        await service.update(id, { amount: 200 } as any, USER_ID);
+
+        const [, , { $set }] = transactionCalls('updateOne')[0];
+        expect($set.paid_amount).toBeNull();
+      });
+
       it('does not leave a partial balance adjustment when the write fails', async () => {
         transactionRepository.findOne.mockResolvedValue(
           existingTransaction({
@@ -1065,6 +1140,21 @@ describe('TransactionService', () => {
       ]);
     });
 
+    it('computes effective_amount for every item with the shared rule', async () => {
+      await service.findAll(1, query);
+
+      const stages = lastPaginateOptions().preQueryStages;
+      expect(stages[0].$set.effective_amount).toBe(EFFECTIVE_AMOUNT);
+    });
+
+    it('allows sorting by effective_amount while keeping amount sortable', async () => {
+      await service.findAll(1, query);
+
+      expect(lastPaginateOptions().sortableFields).toEqual(
+        expect.arrayContaining(['effective_amount', 'amount']),
+      );
+    });
+
     it('omits the date range filter entirely when no range is given', async () => {
       await service.findAll(1, query);
 
@@ -1154,6 +1244,18 @@ describe('TransactionService', () => {
         $gte: '2026-07-01',
         $lt: '2026-08-01',
       });
+    });
+
+    it('getCategoryBreakdown sums the effective amount', async () => {
+      await service.getCategoryBreakdown(1, '2026-07');
+
+      expect(lastSumExpression()).toBe(EFFECTIVE_AMOUNT);
+    });
+
+    it('getPlannedVsUnplanned sums the effective amount', async () => {
+      await service.getPlannedVsUnplanned(1, '2026-07');
+
+      expect(lastSumExpression()).toBe(EFFECTIVE_AMOUNT);
     });
 
     it('getCategoryBreakdown matches the full month', async () => {
@@ -1295,10 +1397,13 @@ describe('TransactionService', () => {
       expect(lastMatchStage()).toEqual(implicitMatch);
     });
 
-    it('omitting status sums the planned amount, unchanged from before', async () => {
+    // EFFECTIVE_AMOUNT values pending transactions at amount and paid ones at
+    // what was paid, so ALL mixes both correctly (value-level cases live in
+    // effective-amount.spec.ts).
+    it('omitting status sums the effective amount', async () => {
       await service.getSummary(1, { month: AUGUST });
 
-      expect(lastSumExpression()).toBe('$amount');
+      expect(lastSumExpression()).toBe(EFFECTIVE_AMOUNT);
     });
 
     describe('status=paid', () => {
@@ -1360,10 +1465,10 @@ describe('TransactionService', () => {
         ).toBe(true);
       });
 
-      it('sums the settled amount, not the planned one', async () => {
+      it('sums the effective amount', async () => {
         await service.getSummary(1, paid);
 
-        expect(lastSumExpression()).toEqual(SETTLED_AMOUNT_EXPRESSION);
+        expect(lastSumExpression()).toBe(EFFECTIVE_AMOUNT);
       });
     });
 
@@ -1421,49 +1526,10 @@ describe('TransactionService', () => {
         ).toBe(false);
       });
 
-      it('sums the planned amount', async () => {
+      it('sums the effective amount (which is amount for pending ones)', async () => {
         await service.getSummary(1, pending);
 
-        expect(lastSumExpression()).toBe('$amount');
-      });
-    });
-
-    describe('settled amount fallback', () => {
-      // The expression is evaluated here the way Mongo would, so these assert the
-      // stated behaviour rather than just the shape of the pipeline.
-      it('uses paid_amount when a real value was recorded', () => {
-        expect(
-          evalSettled(SETTLED_AMOUNT_EXPRESSION, {
-            amount: 100,
-            paid_amount: 90,
-          }),
-        ).toBe(90);
-      });
-
-      it('falls back to amount when paid_amount is absent', () => {
-        expect(evalSettled(SETTLED_AMOUNT_EXPRESSION, { amount: 100 })).toBe(
-          100,
-        );
-      });
-
-      it('falls back to amount when paid_amount is null', () => {
-        expect(
-          evalSettled(SETTLED_AMOUNT_EXPRESSION, {
-            amount: 100,
-            paid_amount: null,
-          }),
-        ).toBe(100);
-      });
-
-      it('falls back to amount when paid_amount is exactly zero', () => {
-        // This is the case $ifNull would have gotten wrong: the entity declares
-        // `default: 0`, so a 0 here means "never recorded", not "paid nothing".
-        expect(
-          evalSettled(SETTLED_AMOUNT_EXPRESSION, {
-            amount: 100,
-            paid_amount: 0,
-          }),
-        ).toBe(100);
+        expect(lastSumExpression()).toBe(EFFECTIVE_AMOUNT);
       });
     });
 
@@ -1499,11 +1565,11 @@ describe('TransactionService', () => {
     });
   });
 
-  describe('getMonthlyTrend settled amounts', () => {
-    it('sums the settled amount rather than the planned one', async () => {
+  describe('getMonthlyTrend effective amounts', () => {
+    it('sums the effective amount rather than the planned one', async () => {
       await service.getMonthlyTrend(1, 6);
 
-      expect(lastSumExpression()).toEqual(SETTLED_AMOUNT_EXPRESSION);
+      expect(lastSumExpression()).toBe(EFFECTIVE_AMOUNT);
     });
 
     it('still buckets only paid transactions, by payment_date', async () => {
@@ -1513,14 +1579,6 @@ describe('TransactionService', () => {
       expect(match.payment_date.$gte).toBeInstanceOf(Date);
       expect(match.payment_date.$lt).toBeInstanceOf(Date);
       expect(match.type).toEqual({ $in: ['EXPENSE', 'INCOME'] });
-    });
-
-    it('values a payment that settled below its planned amount at what was paid', async () => {
-      await service.getMonthlyTrend(1, 6);
-
-      expect(
-        evalSettled(lastSumExpression(), { amount: 250, paid_amount: 200 }),
-      ).toBe(200);
     });
 
     it('agrees with getSummary(status=paid) on how a month is valued and bounded', async () => {
@@ -1607,16 +1665,10 @@ describe('TransactionService', () => {
       expect(match.payment_date.$lt).toEqual(dayToRange('2026-03-31').endDate);
     });
 
-    it('values each payment at the settled amount, like getMonthlyTrend', async () => {
+    it('values each payment at the effective amount, like getMonthlyTrend', async () => {
       await service.getDailySummary(USER_ID, '2026-03-01', '2026-03-31');
 
-      expect(lastSumExpression()).toEqual(SETTLED_AMOUNT_EXPRESSION);
-      expect(
-        evalSettled(lastSumExpression(), { amount: 100, paid_amount: 80 }),
-      ).toBe(80);
-      expect(
-        evalSettled(lastSumExpression(), { amount: 100, paid_amount: 0 }),
-      ).toBe(100);
+      expect(lastSumExpression()).toBe(EFFECTIVE_AMOUNT);
     });
 
     it('buckets days in APP_TIMEZONE, so a late-evening payment keeps its local day', async () => {

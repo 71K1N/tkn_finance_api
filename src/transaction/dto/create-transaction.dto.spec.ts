@@ -82,4 +82,16 @@ describe('CreateTransactionDto', () => {
 
     expect(errors.some((e) => e.property === 'payment_date')).toBe(true);
   });
+
+  it.each([0, -5])('rejects a non-positive paid_amount (%p)', (paid_amount) => {
+    const { errors } = validate({ ...base, paid_amount });
+
+    expect(errors.some((e) => e.property === 'paid_amount')).toBe(true);
+  });
+
+  it('accepts an omitted paid_amount', () => {
+    const { errors } = validate(base);
+
+    expect(errors).toHaveLength(0);
+  });
 });
