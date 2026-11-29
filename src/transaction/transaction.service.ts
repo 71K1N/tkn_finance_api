@@ -353,7 +353,7 @@ export class TransactionService {
       };
     }
 
-    return paginate(this.transactionRepository, query, {
+    const result = await paginate(this.transactionRepository, query, {
       searchableFields: ['name', 'description'],
       filterableFields: [
         'name',
@@ -395,6 +395,16 @@ export class TransactionService {
         },
       ],
     });
+
+    // paginate() returns items through aggregateEntity(), which only keeps
+    // @Column fields: the $set above sorts by effective_amount but the field is
+    // dropped from the items. Re-attach it with the in-memory twin of the rule.
+    return {
+      ...result,
+      data: result.data.map((tx) =>
+        Object.assign(tx, { effective_amount: effectiveAmount(tx) }),
+      ),
+    };
   }
 
   async findOne(id: ObjectId, userId: number) {
